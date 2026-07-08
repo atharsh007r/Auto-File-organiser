@@ -1,122 +1,186 @@
-#For file and path organises
-import os
-import shutil as shut
-from pathlib import Path as path
-
-#For automation
+from __future__ import annotations
+import logging
+import shutil
 import time
-from watchdog.observers import Observer
+from pathlib import Path
+from typing import Dict, Set
+
 from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
 
-# Function to find the type of file
-def typeAssigner(i: str) -> str:
-    exts = {
-        "vid": ["mp4", "mkv", "webm", "avi", "mov"],
-        "doc": [
-            "doc", "docx", "docm", "dot", "dotm", "dotx", "rtf", "xls", "xlsx", "xlsm", "xlt", "xltm", "xltx", "xlsb",
-            "ppt", "pptx", "pptm", "pot", "potm", "potx", "pps", "ppsm", "ppsx", "txt", "pdf", "csv", "html"
-        ],
-        "img": ["apng", "png", "webp", "svg", "jpg", "jpeg", "jfif", "pjpeg", "pjp", "gif", "avif"],
-        "zipp": ["zip"],
-        "aud": ["mp3", "ogg", "aac", "flac", "wma", "alac", "wav"]
-    }
-    if "." in i:
-        ext = i.partition(".")[-1:][0]
-        for key in exts:
-            if ext in exts[key]:
-                return key
-    else:
-        if i  in ["Videos", "Images", "Audios", "Documents", "Others"]:
-            return 1
-    return 0
+# ---------------- CONFIG ---------------- #
 
-# Move the file into respective folder
-def typeMover(f: str, ippath: str) -> None:
-    ftype = typeAssigner(f.rpartition("\\")[-1:][0])
+LOCK_TIMEOUT = 10
+CHECK_INTERVAL = 0.5
 
-    def moveAssist(t: str) -> None:
-        dest_dir = path(ippath) / t
-        dest_dir.mkdir(parents=True, exist_ok=True)
+CATEGORY_EXTENSIONS: Dict[str, Set[str]] = {
+    "Videos": {"mp4", "mkv", "avi", "mov", "webm"},
+    "Images": {"jpg", "jpeg", "png", "gif", "bmp", "svg", "webp", "avif", "jfif"},
+    "Documents": {
+        "pdf", "txt", "doc", "docx", "docm",
+        "xls", "xlsx", "ppt", "pptx",
+        "csv", "rtf", "html"
+    },
+    "Audios": {"mp3", "wav", "ogg", "flac", "aac", "wma", "alac"},
+    "ZIPs": {"zip", "rar", "7z", "tar", "gz"},
+}
 
-        cp = path(ippath) / t / path(f).name
+TEMP_EXTENSIONS = {
+    ".crdownload",
+    ".part",
+    ".tmp",
+    ".download",
+}
 
-        if wait_until_free(f,ippath):
-            if not cp.exists():
-                shut.move(f, dest_dir)
-            else:
-                os.remove(f)
+CATEGORY_FOLDERS = set(CATEGORY_EXTENSIONS.keys()) | {"Others"}
 
-    if ftype == "vid":
-        moveAssist("Videos")
-    elif ftype == "img":
-        moveAssist("Images")
-    elif ftype == "doc":
-        moveAssist("Documents")
-    elif ftype == "aud":
-        moveAssist("Audios")
-    elif ftype == "zipp":
-        moveAssist("ZIPs")
-    elif ftype == 0:
-        moveAssist("Others")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%H:%M:%S",
+)
 
-# Handles simultaneous file access errors
-def wait_until_free(file_path: path, ippath: str, timeout=10):
-    p = path(file_path)
+# -------------- HELPERS ----------------- #
 
-    # If folder: push into Others
-    if p.is_dir():
-        others_dir = path(ippath) / "Others"
-        others_dir.mkdir(parents=True, exist_ok=True)
-        cp = others_dir / p.name
+def get_category(file_path: Path) -> str:
+    ext = file_path.suffix.lower().lstrip(".")
+    for category, extensions in CATEGORY_EXTENSIONS.items():
+        if ext in extensions:
+            return category
+    return "Others"
 
-        if not cp.exists():
-            shut.move(str(p), others_dir)
-        else:
-            shut.rmtree(str(p))
-        return False
 
-    # If file: Wait till free
+def is_temp_file(file_path: Path) -> bool:
+    return file_path.suffix.lower() in TEMP_EXTENSIONS
+
+
+def wait_until_free(file_path: Path) -> bool:
     start = time.time()
     while True:
         try:
-            with open(p, "rb"):
+            with open(file_path, "rb"):
                 return True
         except PermissionError:
-            if time.time() - start > timeout:
+            if time.time() - start > LOCK_TIMEOUT:
+                logging.warning("Timed out waiting: %s", file_path.name)
                 return False
-            time.sleep(0.5)
+            time.sleep(CHECK_INTERVAL)
+        except FileNotFoundError:
+            return False
 
 
-# Organiser
-def organise(pat: str):
-    p = path(pat)
-    for i in p.iterdir():
-        typeMover(str(i), pat)
+def unique_destination(destination: Path) -> Path:
+    if not destination.exists():
+        return destination
 
-class MyHandler(FileSystemEventHandler):
-    def __init__(self, ippath):
-        self.ippath = ippath
+    stem = destination.stem
+    suffix = destination.suffix
+    parent = destination.parent
+
+    counter = 1
+    while True:
+        candidate = parent / f"{stem} ({counter}){suffix}"
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+# -------------- CORE -------------------- #
+
+def move_item(item: Path, monitor_path: Path) -> None:
+    if item.name in CATEGORY_FOLDERS:
+        return
+
+    if item.is_dir():
+        destination_folder = monitor_path / "Others"
+        destination_folder.mkdir(exist_ok=True)
+
+        destination = unique_destination(destination_folder / item.name)
+        try:
+            shutil.move(str(item), str(destination))
+            logging.info("Moved folder -> %s", destination.name)
+        except Exception as exc:
+            logging.error(exc)
+        return
+
+    if is_temp_file(item):
+        return
+
+    if not wait_until_free(item):
+        return
+
+    category = get_category(item)
+
+    destination_folder = monitor_path / category
+    destination_folder.mkdir(exist_ok=True)
+
+    destination = unique_destination(destination_folder / item.name)
+
+    try:
+        shutil.move(str(item), str(destination))
+        logging.info("%s -> %s", item.name, category)
+    except Exception as exc:
+        logging.error(exc)
+
+
+def organize_directory(monitor_path: Path) -> None:
+    for item in monitor_path.iterdir():
+        move_item(item, monitor_path)
+
+
+# ----------- WATCHDOG ------------------- #
+
+class OrganizerHandler(FileSystemEventHandler):
+
+    def __init__(self, monitor_path: Path):
+        self.monitor_path = monitor_path
 
     def on_created(self, event):
-        organise(self.ippath)
+        if event.is_directory:
+            return
+        organize_directory(self.monitor_path)
 
-# Driver
-def main():
-    ippath = input("Enter the path to monitor: ").strip()
-    organise(ippath)
+    def on_moved(self, event):
+        organize_directory(self.monitor_path)
 
-    event_handler = MyHandler(ippath)
+
+# -------------- MAIN -------------------- #
+
+def main() -> None:
+    directory = input("Enter folder path: ").strip()
+
+    monitor_path = Path(directory)
+
+    if not monitor_path.exists():
+        print("Directory not found.")
+        return
+
+    if not monitor_path.is_dir():
+        print("Not a directory.")
+        return
+
+    logging.info("Initial organization...")
+    organize_directory(monitor_path)
+
+    event_handler = OrganizerHandler(monitor_path)
+
     observer = Observer()
-    observer.schedule(event_handler, ippath)
+    observer.schedule(event_handler, str(monitor_path), recursive=False)
     observer.start()
+
+    logging.info("Watching: %s", monitor_path)
+    logging.info("Press Ctrl+C to stop")
 
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
+        logging.info("Stopping...")
         observer.stop()
+
     observer.join()
+    logging.info("Stopped.")
+
 
 if __name__ == "__main__":
     main()
-
